@@ -2,6 +2,7 @@ package io.github.vrlmvg.vault
 
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
+import io.ktor.client.plugins.defaultRequest
 import io.ktor.client.request.forms.submitForm
 import io.ktor.client.request.get
 import io.ktor.client.request.header
@@ -23,7 +24,7 @@ import java.util.Base64
 import java.util.concurrent.TimeUnit
 
 class VaultWrongPasswordException(message: String? = null) : Exception(message ?: "Email or master password is incorrect.")
-class VaultWrongCodeException : Exception("That two-step login code is incorrect.")
+class VaultWrongCodeException(message: String = "That two-step login code is incorrect.") : Exception(message)
 class VaultSessionExpiredException : Exception("Your login has expired. Sign in again.")
 class VaultServerException(message: String) : Exception(message)
 
@@ -36,6 +37,8 @@ data class TokenResponse(
 sealed interface LoginResult {
     data class Success(val token: TokenResponse) : LoginResult
     data class TwoFactorRequired(val providers: List<Int>) : LoginResult
+    /** Official cloud emailed a one-time code to verify this new device (accounts without 2FA). */
+    data object NewDeviceVerificationRequired : LoginResult
 }
 
 /** The Bitwarden endpoints Vaultwarden implements that a read-only client needs. */
@@ -44,6 +47,12 @@ class VaultApi(server: String) {
     private val json = Json { ignoreUnknownKeys = true }
     private val client = HttpClient(OkHttp) {
         expectSuccess = false
+        // Official Bitwarden cloud rejects token/API requests that don't identify the client
+        // (HTTP 400 "No client version header found", or invalid_client_version if it's too old).
+        // Vaultwarden ignores these headers. See issues #1, #2 and #3.
+        defaultRequest {
+            CLIENT_HEADERS.forEach { (name, value) -> header(name, value) }
+        }
         engine {
             config {
                 connectTimeout(15, TimeUnit.SECONDS)
@@ -76,6 +85,7 @@ class VaultApi(server: String) {
         deviceId: String,
         twoFactorCode: String? = null,
         twoFactorProvider: Int = TOTP_PROVIDER,
+        newDeviceOtp: String? = null,
     ): LoginResult {
         val response = client.submitForm(
             url = "$base/identity/connect/token",
@@ -93,6 +103,8 @@ class VaultApi(server: String) {
                     append("twoFactorProvider", twoFactorProvider.toString())
                     append("twoFactorRemember", "0")
                 }
+                // Accounts without 2FA must confirm an emailed code the first time a device signs in.
+                if (newDeviceOtp != null) append("newDeviceOtp", newDeviceOtp)
             },
         ) {
             // Bitwarden's cloud requires this; Vaultwarden ignores it.
@@ -103,8 +115,11 @@ class VaultApi(server: String) {
         if (response.status.isSuccess() && body != null) return LoginResult.Success(token(body))
 
         val providers = body?.array("twoFactorProviders")?.mapNotNull { it.toString().trim('"').toIntOrNull() }.orEmpty()
+        val newDeviceVerification = indicatesNewDeviceVerification(body)
         return when {
             providers.isNotEmpty() && twoFactorCode == null -> LoginResult.TwoFactorRequired(providers)
+            newDeviceVerification && newDeviceOtp == null -> LoginResult.NewDeviceVerificationRequired
+            newDeviceVerification -> throw VaultWrongCodeException("That verification code is incorrect. Check the code emailed to you.")
             twoFactorCode != null && response.status == HttpStatusCode.BadRequest -> throw VaultWrongCodeException()
             response.status == HttpStatusCode.BadRequest -> throw VaultWrongPasswordException(errorMessage(body))
             else -> throw VaultServerException("Server returned HTTP ${response.status.value}.")
@@ -166,5 +181,35 @@ class VaultApi(server: String) {
         private const val CLIENT_ID = "mobile"
         private const val DEVICE_TYPE_ANDROID = "0"
         private const val DEVICE_NAME = "Light Phone"
+
+        // Bitwarden's cloud identifies clients by name + version. It returns HTTP 400 when the
+        // version header is missing ("No client version header found") and again, as
+        // invalid_client_version ("Please update your app"), when it judges the version too old.
+        // The server enforces only a minimum, so this need not match an exact release, but keep it
+        // reasonably current (format YYYY.M.minor). Vaultwarden ignores all of this.
+        private const val CLIENT_NAME = "mobile"
+        private const val CLIENT_VERSION = "2026.11.0"
+
+        /** Client-identifying headers every request must carry for the official cloud to accept it. */
+        val CLIENT_HEADERS: List<Pair<String, String>> = listOf(
+            "Bitwarden-Client-Name" to CLIENT_NAME,
+            "Bitwarden-Client-Version" to CLIENT_VERSION,
+            "Device-Type" to DEVICE_TYPE_ANDROID,
+        )
     }
+}
+
+/**
+ * Official cloud signals its new-device email check with an HTTP 400 whose error is "device_error"
+ * and whose message is "new device verification required" (the same reply comes back when a
+ * submitted code is wrong). Keys here are already lower-camel-cased by [VaultDecryptor.normaliseKeys].
+ * Vaultwarden never sends this.
+ */
+internal fun indicatesNewDeviceVerification(body: JsonObject?): Boolean {
+    if (body == null) return false
+    val detail = (body.obj("errorModel")?.str("message")
+        ?: body.str("message")
+        ?: body.str("error_description")).orEmpty()
+    return detail.contains("new device verification", ignoreCase = true) ||
+        (body.str("error") == "device_error" && detail.contains("verification", ignoreCase = true))
 }
