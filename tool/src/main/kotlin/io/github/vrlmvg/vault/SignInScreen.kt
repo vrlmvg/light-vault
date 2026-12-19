@@ -28,6 +28,7 @@ sealed interface SignInStep {
     data object Email : SignInStep
     data object Password : SignInStep
     data object TwoFactor : SignInStep
+    data object NewDeviceVerification : SignInStep
     data object Pin : SignInStep
     data object ConfirmPin : SignInStep
     data class Working(val text: String, val detail: String? = null) : SignInStep
@@ -94,6 +95,10 @@ class SignInViewModel(private val store: VaultStore) : LightViewModel<Unit>() {
                     }
                     go(SignInStep.TwoFactor)
                 }
+                LoginResult.NewDeviceVerificationRequired -> {
+                    masterKeyForLater = masterKey
+                    go(SignInStep.NewDeviceVerification)
+                }
                 is LoginResult.Success -> finishLogin(result.token, masterKey)
             }
         }
@@ -107,6 +112,21 @@ class SignInViewModel(private val store: VaultStore) : LightViewModel<Unit>() {
             when (val result = VaultApi(server).use { it.login(email, passwordHash, store.deviceId(), code) }) {
                 is LoginResult.Success -> finishLogin(result.token, masterKeyForLater ?: throw VaultWrongPasswordException())
                 is LoginResult.TwoFactorRequired -> throw VaultWrongCodeException()
+                LoginResult.NewDeviceVerificationRequired -> throw VaultServerException("Unexpected verification step. Sign in again.")
+            }
+        }
+    }
+
+    fun submitNewDeviceCode(text: CharSequence) {
+        val code = text.toString().filter(Char::isDigit)
+        if (code.length != 6) return showError("Enter the 6-digit code emailed to you.")
+        working("Verifying code…")
+        launch(onError = { go(SignInStep.NewDeviceVerification) }) {
+            when (val result = VaultApi(server).use { it.login(email, passwordHash, store.deviceId(), newDeviceOtp = code) }) {
+                is LoginResult.Success -> finishLogin(result.token, masterKeyForLater ?: throw VaultWrongPasswordException())
+                is LoginResult.TwoFactorRequired -> throw VaultServerException("This account needs a two-step login code. Sign in again.")
+                LoginResult.NewDeviceVerificationRequired ->
+                    throw VaultWrongCodeException("That verification code is incorrect. Check the code emailed to you.")
             }
         }
     }
@@ -145,6 +165,7 @@ class SignInViewModel(private val store: VaultStore) : LightViewModel<Unit>() {
         SignInStep.Email -> { go(SignInStep.Server, server); true }
         SignInStep.Password -> { go(SignInStep.Email, email); true }
         SignInStep.TwoFactor -> { go(SignInStep.Password); true }
+        SignInStep.NewDeviceVerification -> { go(SignInStep.Password); true }
         SignInStep.Pin, SignInStep.ConfirmPin -> { go(SignInStep.Pin); true }
     }
 
@@ -226,6 +247,7 @@ class SignInScreen(sealedActivity: SealedLightActivity) : LightScreen<Unit, Sign
                 SignInStep.Email -> editor("Email", "NEXT", viewModel::submitEmail)
                 SignInStep.Password -> editor("Master password", "SIGN IN", viewModel::submitPassword)
                 SignInStep.TwoFactor -> editor("Authenticator code", "VERIFY", viewModel::submitTwoFactor)
+                SignInStep.NewDeviceVerification -> editor("Code emailed to you", "VERIFY", viewModel::submitNewDeviceCode)
                 SignInStep.Pin -> editor("Choose a PIN", "NEXT", viewModel::submitPin)
                 SignInStep.ConfirmPin -> editor("Repeat PIN", "SAVE", viewModel::confirmPin)
                 is SignInStep.Working -> Column(Modifier.fillMaxSize()) {
